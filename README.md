@@ -1,101 +1,73 @@
 # Offline Outdoor RAG
 
-A local, fully offline retrieval-augmented generation (RAG) demo. It answers
-outdoor safety questions (hiking, camping, weather, wildlife, water,
-emergencies) using a small curated corpus of adapted public documents from the
-U.S. National Park Service (NPS) and the Centers for Disease Control and
-Prevention (CDC).
+**인터넷 연결이 불안정한 환경에서도 문서를 검색해 답변하고, 참고한 원문을 함께 보여 주는 로컬 RAG 데모입니다.**
 
-Everything runs on your machine:
+미국 국립공원관리청(NPS)과 질병통제예방센터(CDC)의 공개 자료를 Markdown으로 정리해, 캠핑과 하이킹 관련 질문을 검색하고 답변합니다. 문서 정제와 인덱싱부터 검색, 프롬프트 구성, 출처를 표시하는 웹 UI까지 하나의 흐름으로 구현했습니다.
 
-- **Embeddings** — `intfloat/multilingual-e5-base` via sentence-transformers.
-- **Vector store** — Chroma, persisted to `chroma_db/`.
-- **LLM** — a local model served by [Ollama](https://ollama.com) (default
-  `gemma3:4b`).
-- **Web UI** — a single-page chat interface served by FastAPI.
+![캠핑장 가이드에 대한 한국어 답변과 검색된 원문 출처를 나란히 보여 주는 데모 화면](assets/local-rag-demo.png)
 
-No document text or question ever leaves your computer.
+*로컬 Ollama 실행 화면. 한국어 질문으로 영문 자료를 검색하고, 답변 옆에서 문서 제목과 발행 기관, 검색된 문서 일부와 원문 링크를 확인할 수 있습니다.*
 
-## Requirements
+## 시스템 흐름
 
-- Python 3.9+
-- [Ollama](https://ollama.com/download)
-- 16 GB RAM or more recommended
+```mermaid
+flowchart TB
+    subgraph INDEX[서버 시작 시 인덱싱]
+        direction LR
+        DOC["공개 Markdown 문서"] --> CHUNK["제목 단위 분할 및 출처 보존"]
+        CHUNK --> EMBED["multilingual-e5 문서 임베딩"]
+    end
 
-## Setup
+    EMBED --> DB[(Chroma 로컬 인덱스)]
 
-### 1. Install Ollama and pull the model
+    subgraph CHAT[질문 처리]
+        direction TB
+        UI["웹 UI (POST /api/chat)"] --> RETRIEVE["질문 임베딩, 후보 검색과 재정렬"]
+        RETRIEVE --> PROMPT["상위 문서와 최근 질문으로 프롬프트 구성"]
+        PROMPT --> OLLAMA["Ollama (로컬 기본)"]
+        PROMPT --> GEMINI["Gemini API (선택 설정)"]
+        OLLAMA --> RESPONSE["답변 + 검색된 출처"]
+        GEMINI --> RESPONSE
+        RETRIEVE --> RESPONSE
+    end
+
+    DB --> RETRIEVE
+```
+
+현재 코퍼스의 문서 17편은 기본 설정에서 137개 청크로 인덱싱됩니다. FastAPI는 시작할 때 임베딩 모델과 Chroma 인덱스를 한 번 로드합니다. 기존 인덱스가 있으면 재사용하고, 더 최근에 수정된 문서나 매니페스트가 발견되면 전체 인덱스를 다시 만듭니다. [인덱스 로딩 코드](src/indexing.py)
+
+## 설계 결정
+
+### 1. 문서의 제목 구조를 검색 단위에 반영
+
+안전 자료는 같은 문서에서도 섹션에 따라 적용 조건이 달라집니다. 예를 들어 한 캠핑 가이드 안에 예약과 등록, 야영지 선택, 텐트 설치가 함께 들어 있습니다. Markdown 제목을 기준으로 먼저 나누고, 긴 섹션만 글자 수 기준으로 한 번 더 분할했습니다. 각 청크에는 문서 제목과 절 경로를 남겼고, 발행 기관과 원문 URL은 메타데이터로 보관해 API 응답과 UI까지 전달합니다. [문서 로더](src/loader.py)
+
+### 2. 검색어와 답변 맥락을 API에서 분리
+
+문서와 질문에는 multilingual-e5의 `passage:`와 `query:` 접두사를 각각 적용합니다. `/api/chat`은 기본적으로 `query` 하나로 동작하며, 호출자가 `search`와 `context`를 따로 지정할 수도 있습니다. 이렇게 하면 문서와 유사한 표현으로 검색하면서, 사용자의 상황은 답변 프롬프트에 전달할 수 있습니다. 이전 답변의 반복을 줄이기 위해 최근 대화에서는 최대 세 개의 질문만 프롬프트에 넣습니다. [API](src/server.py), [임베딩](src/embeddings.py), [프롬프트](src/prompt.py)
+
+### 3. 주제 선택은 관련 문서의 순위에만 반영
+
+캠핑 질문에도 야생동물이나 날씨 정보가 필요할 수 있습니다. 벡터 검색으로 최대 24개 후보를 가져온 뒤, 사용자가 주제를 고르면 다른 카테고리의 후보에 거리 패널티를 더합니다. 이 순서에서 상위 8개를 골라 프롬프트에 전달하므로, 다른 주제의 문서도 질문과 충분히 가까우면 근거로 제공됩니다. [검색과 재정렬](src/qa.py)
+
+### 4. 검색은 공통으로 유지하고 답변 생성만 교체
+
+기본 구성은 `Ollama + Gemma 3 4B`로, 임베딩부터 답변 생성까지 같은 머신에서 처리합니다. 모델을 함께 띄우기 어려운 배포 환경을 고려해, `LLM_BACKEND=gemini`로 생성 단계만 Gemini API에 위임할 수 있게 했습니다. 두 모드는 같은 인덱스, 검색 로직, 프롬프트를 사용합니다. Gemini 모드에서는 질문과 검색 문서를 담은 프롬프트가 외부 API로 전송됩니다. [생성 백엔드 코드](src/qa.py), [환경 변수 예시](.env.example)
+
+## 로컬 실행
+
+Python 3.12와 [Ollama](https://ollama.com/download)를 준비합니다. 저장소 루트에서 실행하세요.
 
 ```bash
-# After installing Ollama:
 ollama pull gemma3:4b
+python setup.py
+python serve.py
 ```
 
-Make sure the Ollama server is running (`ollama serve`, or the desktop app).
+Ollama 앱 또는 `ollama serve`가 실행 중이어야 합니다. 브라우저에서 [http://127.0.0.1:8000](http://127.0.0.1:8000)을 열면 됩니다. 최초 실행 시 임베딩 모델을 다운로드하고 벡터 인덱스를 생성합니다.
 
-### 2. Create the Python environment and install dependencies
+## 데모 범위
 
-```bash
-python setup.py        # or: python3 setup.py
-```
+정적 문서를 대상으로 하며, 근거가 부족하거나 실시간 확인이 필요한 질문은 프롬프트에서 처리하도록 했습니다. 오른쪽 패널은 모델에 전달한 검색 결과를 문서별로 보여 줍니다. 답변 문장마다 근거 문서를 연결하고 검증하는 작업은 후속 과제입니다.
 
-This creates a `.venv/` virtual environment and installs everything from
-`requirements.txt`. Only the standard library is needed to run `setup.py`
-itself.
-
-## Run
-
-```bash
-python serve.py        # or: python3 serve.py
-```
-
-`serve.py` re-executes itself inside `.venv`, starts the FastAPI server on
-<http://127.0.0.1:8000>, and opens your browser once the server is ready. The
-first run can take a while because the embedding model is downloaded and the
-vector database is built.
-
-Stop the server with `Ctrl+C`.
-
-## How it works
-
-1. **Indexing** — Markdown documents under `docs/` are split into chunks,
-   embedded, and stored in Chroma (`chroma_db/`). The corpus is only re-indexed
-   when a source file changes, so subsequent startups are fast.
-2. **Retrieval** — your question is embedded and the nearest chunks are
-   fetched. An optional category (camping / water / wildlife / weather /
-   emergencies) softly re-ranks results toward that topic.
-3. **Generation** — the retrieved chunks and recent question history are built
-   into a prompt and sent to the local Ollama model, which answers strictly
-   from the provided documents.
-
-## Project layout
-
-```text
-setup.py                  # Create .venv and install dependencies
-serve.py                  # Launch the FastAPI server and open the browser
-requirements.txt          # Runtime Python dependencies
-src/
-  server.py               # FastAPI app: static UI + /api/chat
-  qa.py                   # Retrieval -> generation core (calls Ollama)
-  indexing.py             # Build/load the Chroma vector DB, change detection
-  embeddings.py           # multilingual-e5 embedding wrapper (query:/passage:)
-  loader.py               # Load and chunk docs/ Markdown into Documents
-  prompt.py               # Build the LLM prompt from chunks + history
-  config.py               # Paths and model name
-static/index.html         # Single-page chat UI
-docs/                     # Indexed Markdown corpus (grouped by category)
-scripts/                  # Corpus-generation scrapers (see scripts/README.md)
-chroma_db/                # Persisted vector store (generated)
-```
-
-## Notes
-
-- Add or edit `.md` files under `docs/` and the corpus is automatically
-  re-indexed on the next startup.
-- To change the LLM, pull another model with Ollama and update `MODEL` in
-  [src/config.py](src/config.py). The model name must match one you have
-  already pulled.
-- The documents in `docs/` are adapted from public agency material and are for
-  demonstration only. See [NOTICE.md](NOTICE.md) for provenance and reuse
-  details, and [scripts/README.md](scripts/README.md) for how the corpus is
-  generated.
+공개 자료의 수집과 Markdown 변환 과정은 [수집 스크립트 문서](scripts/README.md)에서, 출처와 이용 안내는 [NOTICE.md](NOTICE.md)에서 확인할 수 있습니다.
